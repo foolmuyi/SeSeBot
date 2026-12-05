@@ -71,6 +71,9 @@ Examples:
 #### Poetry command
 `/shici`
 
+#### Comment display
+JavDB and Jandan comments use MarkdownV2 with numbered quotes. Every displayed comment is fully expanded, including long comments. Content exceeding Telegram's message limit is excerpted with a notice and a link to the original page. Webpage previews remain enabled.
+
 #### Sticker to GIF
 Send a sticker directly to the bot in a private chat (whitelisted users only).
 Static WebP, animated TGS, and video WebM stickers are converted to a `sticker.gif` file.

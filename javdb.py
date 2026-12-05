@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import random
@@ -16,6 +17,7 @@ from urllib.parse import urljoin, urlsplit
 from curl_cffi import requests
 from dotenv import load_dotenv, set_key
 from bs4 import BeautifulSoup
+from PIL import Image
 from http_utils import fetch_response
 
 
@@ -24,6 +26,7 @@ load_dotenv(_JAVDB_ENV_PATH)
 logger = logging.getLogger(__name__)
 _JAVDB_BASE_URL = 'https://javdb.com'
 _PREVIEW_WORKERS = 3
+_MAX_IMAGE_PIXELS = 20_000_000
 _PREVIEW_DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=_PREVIEW_WORKERS, thread_name_prefix="javdb-preview")
 _REVIEW_COOKIE_LOCK = Lock()
 _LAST_REVIEW_HREF = '/v/8w7Da'
@@ -33,9 +36,21 @@ class JavdbLoginRequiredError(ValueError):
     pass
 
 
-def _fetch(url, *, error_message, timeout=(3, 30), **kwargs):
+class JavdbPreviewUnavailableError(ValueError):
+    pass
+
+
+def _fetch(url, *, error_message, timeout=(3, 30), cancel_event=None, **kwargs):
+    def cancellable_request(**options):
+        _check_download_cancelled(cancel_event)
+        try:
+            return requests.get(**options)
+        except Exception:
+            _check_download_cancelled(cancel_event)
+            raise
+
     return fetch_response(
-        requests.get,
+        requests.get if cancel_event is None else cancellable_request,
         url=url,
         attempts=4,
         timeout=timeout,
@@ -124,6 +139,15 @@ def download_javdb_img(url):
         error_message=f'Failed to download javdb image {name}',
         retry_delay=2,
     )
+    try:
+        with Image.open(io.BytesIO(response.content)) as image:
+            if image.width * image.height > _MAX_IMAGE_PIXELS:
+                raise Image.DecompressionBombError('JavDB image exceeds the decode limit')
+            image.load()
+    except Image.DecompressionBombError:
+        raise ValueError('JavDB image is too large to decode safely') from None
+    except (OSError, ValueError, SyntaxError):
+        raise ValueError('JavDB image response is not a valid image') from None
     return response.content
 
 
@@ -154,7 +178,15 @@ def _ordered_downloads(download, items, *, cancel_event=None):
 
 
 def download_javdb_imgs(urls):
-    return list(_ordered_downloads(download_javdb_img, urls))
+    def download_preview_image(url):
+        try:
+            return download_javdb_img(url)
+        except ValueError as exc:
+            logger.warning('Skipping unavailable JavDB preview image %s: %s', url, exc)
+            return None
+
+    # Keep one result per URL so skipping a failed image preserves their order.
+    return list(_ordered_downloads(download_preview_image, urls))
 
 
 def _movie_id(href):
@@ -179,8 +211,12 @@ def _media_url(base_url, href, *, same_origin=False):
     return url
 
 
+def _is_login_url(url):
+    return urlsplit(url).path.rstrip('/') in ('/login', '/sign_in', '/users/sign_in')
+
+
 def _parse_movie_page(response):
-    if urlsplit(response.url).path.rstrip('/') in ('/login', '/sign_in', '/users/sign_in'):
+    if _is_login_url(response.url):
         raise JavdbLoginRequiredError('JavDB 未接受当前登录状态，请更新 Cookie 后重试。')
     soup = BeautifulSoup(response.text, 'html.parser')
     if soup.select_one('#challenge-form, #challenge-running') or (
@@ -296,6 +332,7 @@ def _fetch_hls_media_playlist(playlist_url, referer, cookies, *, cancel_event=No
             error_message='Failed to fetch JavDB preview playlist',
             headers={'Referer': referer},
             cookies=cookies,
+            cancel_event=cancel_event,
         )
         final_url = _media_url(playlist_url, playlist.url)
         if final_url != playlist_url and final_url in visited:
@@ -371,6 +408,7 @@ def _download_hls_media(text, playlist_url, cookies, destination, *, cancel_even
                 error_message='Failed to fetch JavDB preview key',
                 headers={'Referer': playlist_url},
                 cookies=cookies,
+                cancel_event=cancel_event,
             ).content
             if len(key) != 16:
                 raise ValueError('JavDB preview key has an unexpected size')
@@ -385,6 +423,7 @@ def _download_hls_media(text, playlist_url, cookies, destination, *, cancel_even
             error_message='Failed to download JavDB preview segment',
             headers={'Referer': playlist_url},
             cookies=cookies,
+            cancel_event=cancel_event,
         )
         _check_download_cancelled(cancel_event)
         return _decrypt_hls_segment(response.content, keys[key_url], iv)
@@ -407,7 +446,7 @@ def download_javdb_preview_video(href, *, page=None, cancel_event=None):
             'This content requires login to view' in page.get_text(' ', strip=True)
         ):
             raise JavdbLoginRequiredError('JavDB 未接受当前登录状态，请更新 Cookie 后重试。')
-        raise ValueError('这部影片没有预告片。')
+        raise JavdbPreviewUnavailableError('这部影片没有预告片。')
     token = page.select_one('meta[name="csrf-token"][content]')
     if token is None or not token['content']:
         raise ValueError('Failed to fetch JavDB preview video: missing CSRF token')
@@ -430,7 +469,13 @@ def download_javdb_preview_video(href, *, page=None, cancel_event=None):
             },
             cookies=cookies,
             allow_redirects=False,
+            cancel_event=cancel_event,
         )
+        if _is_login_url(preview.url) or (
+            300 <= getattr(preview, 'status_code', 200) < 400
+            and _is_login_url(urljoin(preview_url, preview.headers.get('Location', '')))
+        ):
+            raise JavdbLoginRequiredError('JavDB 未接受当前登录状态，请更新 Cookie 后重试。')
         try:
             playlist_url = _media_url(movie_url, preview.json()['url'], same_origin=True)
         except (ValueError, KeyError, TypeError):
@@ -467,7 +512,10 @@ def download_javdb_preview_video(href, *, page=None, cancel_event=None):
             logger.warning('ffmpeg could not remux JavDB preview: %s', result.stderr.strip()[-300:])
             raise ValueError('Failed to prepare JavDB preview video')
         with open(output, 'rb') as output_file:
-            return output_file.read()
+            video = output_file.read()
+        if not video:
+            raise ValueError('JavDB preview video is empty')
+        return video
 
 
 def get_javdb_ranking(filtered):
@@ -520,12 +568,20 @@ def get_javdb_preview(href, *, page=None):
     movie_url = _JAVDB_BASE_URL + '/v/' + _movie_id(href)
     if page is None:
         page = get_javdb_movie_page(href)
+    preview_container = page.select_one('div.tile-images.preview-images')
+    if preview_container is None:
+        return []
     image_urls = []
     seen = set()
-    for image in page.select('div.tile-images a.tile-item[href]'):
+    for image in preview_container.select('a.tile-item[href]'):
+        if image.find_parent('div', class_='tile-images') is not preview_container:
+            continue
         try:
             image_url = _media_url(movie_url, image['href'])
         except ValueError:
+            continue
+        parsed_url = urlsplit(image_url)
+        if parsed_url.hostname == 'javdb.com' and re.fullmatch(r'/v/[A-Za-z0-9]+/?', parsed_url.path):
             continue
         if image_url not in seen:
             seen.add(image_url)

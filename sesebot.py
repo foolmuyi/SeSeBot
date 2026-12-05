@@ -18,8 +18,10 @@ from aichat import (
     stream_ai_response,
 )
 from jandan import get_top_comments, get_comment_img, get_hot_sub_comments
+from message_formatting import format_javdb_message, format_jandan_message, send_formatted_message
 from javdb import (
     JavdbLoginRequiredError,
+    JavdbPreviewUnavailableError,
     download_javdb_img,
     download_javdb_imgs,
     download_javdb_preview_video,
@@ -300,9 +302,9 @@ class TelegramBot:
         finally:
             if has_comment == True:  # 至少要成功获取到图片链接才能尝试获取评论
                 try:
-                    hot_sub_comments = await asyncio.to_thread(get_hot_sub_comments, comment_id)
-                    text2send = hot_sub_comments + '\n' + comment['comment_url']
-                    await self.application.bot.send_message(chat_id=chat_id, text=text2send)
+                    hot_sub_comments = await asyncio.to_thread(get_hot_sub_comments, comment_id, structured=True)
+                    message = format_jandan_message(hot_sub_comments, comment['comment_url'])
+                    await send_formatted_message(self.application.bot.send_message, message, chat_id=chat_id)
                 except Exception as e:
                     logger.exception("get_jandan_imgs hot_sub_comments failed")
                     await self.application.bot.send_message(chat_id=chat_id, text=('Error:\n' + str(e)))
@@ -374,33 +376,30 @@ class TelegramBot:
             chat_id = str(update.effective_message.chat.id)
             filtered_bucket = self.get_filtered_bucket(chat_id)
             msg = await asyncio.to_thread(get_javdb_ranking, filtered_bucket)
-            movie_url = 'https://javdb.com' + msg['href']
-            movie_title = msg['title']
             movie_cover_url = msg['img_src']
             movie_code = msg['code']
-            movie_score = msg['score']
-            movie_info_msg = f"{movie_code}  {movie_title}\n{movie_score}\n{movie_url}\n"
-            movie_cover = await asyncio.to_thread(download_javdb_img, movie_cover_url)
-            filename = movie_cover_url.split("/")[-1]
-            await self.send_image_media(chat_id=chat_id, media_bytes=movie_cover, filename=filename)
+            notices = []
+            try:
+                movie_cover = await asyncio.to_thread(download_javdb_img, movie_cover_url)
+                filename = movie_cover_url.split("/")[-1]
+                await self.send_image_media(chat_id=chat_id, media_bytes=movie_cover, filename=filename)
+            except Exception as exc:
+                logger.warning("JavDB cover unavailable: %s", exc)
+                notices.append('封面暂时无法获取。')
             try:
                 movie_reviews = await asyncio.to_thread(get_javdb_reviews, msg['href'])
             except ValueError as exc:
                 logger.warning("JavDB reviews unavailable: %s", exc)
                 movie_reviews = []
                 notice = str(exc) if isinstance(exc, JavdbLoginRequiredError) else '短评暂时无法获取，请稍后再试。'
-                movie_info_msg += f'\n{notice}\n'
-            if movie_reviews:
-                for each in movie_reviews:
-                    movie_info_msg += f"\n{each['stars']}  {each['time']}\n{each['comment']}"
-            if len(movie_info_msg) > 4096:
-                movie_info_msg = movie_info_msg[:4090] + '......'
+                notices.append(notice)
+            movie_info_msg = format_javdb_message(msg, movie_reviews, notices=notices)
             keyboard = [
                 [InlineKeyboardButton("让我康康", callback_data=f"detail:{msg['href']}"), 
                  InlineKeyboardButton("换一个", callback_data='next:null')]
             ]
             reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.effective_message.reply_text(movie_info_msg, reply_markup=reply_markup)
+            await send_formatted_message(update.effective_message.reply_text, movie_info_msg, reply_markup=reply_markup)
             filtered_bucket.append(movie_code)
             logger.info("JavDB cover task finished")
         except Exception as e:
@@ -417,13 +416,15 @@ class TelegramBot:
             video_task = asyncio.create_task(asyncio.to_thread(
                 download_javdb_preview_video, href, page=page, cancel_event=video_cancel,
             ))
+            last_media_sent = None
             try:
                 try:
                     image_urls = await asyncio.to_thread(get_javdb_preview, href, page=page)
-                    await self._send_javdb_preview_images(chat_id, image_urls)
+                    last_media_sent = await self._send_javdb_preview_images(chat_id, image_urls)
                 except Exception as exc:
                     logger.warning("JavDB preview images unavailable: %s", exc)
                     await self.application.bot.send_message(chat_id=chat_id, text='预览图暂时无法获取，请稍后再试。')
+                    last_media_sent = time.monotonic()
                 try:
                     preview_video = await video_task
                 except Exception as exc:
@@ -432,6 +433,10 @@ class TelegramBot:
                     preview_video_error = exc
                 else:
                     preview_video_error = None
+                if last_media_sent is not None:
+                    delay = 1.5 - (time.monotonic() - last_media_sent)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                 if preview_video:
                     await self.application.bot.send_video(
                         chat_id=chat_id,
@@ -440,7 +445,9 @@ class TelegramBot:
                         supports_streaming=True,
                     )
                 elif preview_video_error is not None:
-                    notice = str(preview_video_error) if isinstance(preview_video_error, JavdbLoginRequiredError) else '预告片暂时无法获取，请稍后再试。'
+                    notice = str(preview_video_error) if isinstance(
+                        preview_video_error, (JavdbLoginRequiredError, JavdbPreviewUnavailableError),
+                    ) else '预告片暂时无法获取，请稍后再试。'
                     await self.application.bot.send_message(chat_id=chat_id, text=notice)
             finally:
                 video_cancel.set()
@@ -455,6 +462,7 @@ class TelegramBot:
     async def _send_javdb_preview_images(self, chat_id, image_urls):
         pending_photos = []
         last_media_sent = None
+        valid_images = 0
 
         async def wait_for_media_slot():
             if last_media_sent is not None:
@@ -481,6 +489,9 @@ class TelegramBot:
             batch_urls = image_urls[offset:offset + 10]
             preview_images = await asyncio.to_thread(download_javdb_imgs, batch_urls)
             for image_url, preview_image in zip(batch_urls, preview_images):
+                if preview_image is None:
+                    continue
+                valid_images += 1
                 if self.should_send_as_photo(preview_image):
                     pending_photos.append(preview_image)
                 else:
@@ -491,6 +502,9 @@ class TelegramBot:
                     await self.send_image_media(chat_id=chat_id, media_bytes=preview_image, filename=filename)
                     last_media_sent = time.monotonic()
             await flush_photos()
+        if image_urls and not valid_images:
+            raise ValueError('No valid JavDB preview images were downloaded')
+        return last_media_sent
 
     async def get_alpha_news(self, context):
         try:

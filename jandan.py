@@ -109,8 +109,8 @@ def get_comment_img(img_url):
     return response.content
 
 
-def get_hot_sub_comments(comment_id):
-    hot_sub_comments = ''
+def get_hot_sub_comments(comment_id, *, structured=False):
+    comments = []
     logger.info("Getting sub comments...")
     sub_comments_url = base_url + f'/api/tucao/list/{comment_id}'
     sub_comments_data = fetch_json(
@@ -138,11 +138,17 @@ def get_hot_sub_comments(comment_id):
         )[:max_fallback_sub_comments]
     for each in hot_sub_comments_list:
         soup = BeautifulSoup(each.get('comment_content') or '', 'html.parser')
-        text = soup.get_text(' ', strip=True)
+        text = soup.get_text('\n' if structured else ' ', strip=True)
         if not text:
             continue
-        hot_sub_comments += text
-        hot_sub_comments += f'    ⭕⭕[{each.get("vote_positive") or 0}]'
-        hot_sub_comments += f'    ❌❌[{each.get("vote_negative") or 0}]'
-        hot_sub_comments += '\n'
-    return hot_sub_comments
+        comments.append({
+            'comment': text,
+            'positive': each.get('vote_positive') or 0,
+            'negative': each.get('vote_negative') or 0,
+        })
+    if structured:
+        return comments
+    return ''.join(
+        f'{comment["comment"]}    ⭕⭕[{comment["positive"]}]    ❌❌[{comment["negative"]}]\n'
+        for comment in comments
+    )

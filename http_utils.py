@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+from concurrent.futures import CancelledError
 from email.utils import parsedate_to_datetime
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,8 @@ def fetch_response(
                 response = request_func(url=url, **kwargs)
             response.raise_for_status()
             return response
+        except CancelledError:
+            raise
         except Exception as exc:
             last_exc = exc
             if attempt < attempts:
