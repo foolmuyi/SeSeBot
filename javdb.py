@@ -16,7 +16,7 @@ from threading import Lock
 from urllib.parse import urljoin, urlsplit
 from curl_cffi import requests
 from dotenv import load_dotenv, set_key
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 from PIL import Image
 from http_utils import fetch_response
 
@@ -596,6 +596,33 @@ def get_javdb_reviews(href):
         return _get_javdb_reviews(href)
 
 
+def _review_author(item):
+    title = item.select_one('.review-title')
+    if title is None:
+        return ''
+    for link in title.select('a[href]'):
+        try:
+            url = urlsplit(link.get('href') or '')
+        except ValueError:
+            continue
+        if not url.path.startswith('/users/') or _is_login_url(url.path):
+            continue
+        if url.netloc and url.hostname != 'javdb.com':
+            continue
+        name = link.get_text(' ', strip=True)
+        if name:
+            return name
+    name = title.select_one('.user-name, .username')
+    if name is not None and name.get_text(strip=True):
+        return name.get_text(' ', strip=True)
+    # Current review fragments put the author in a direct text node, with
+    # ratings, badges and dates in child elements. Do not mix their text in.
+    return ' '.join(
+        str(text).strip() for text in title.find_all(string=True, recursive=False)
+        if not isinstance(text, Comment) and str(text).strip()
+    )
+
+
 def _get_javdb_reviews(href):
     global _LAST_REVIEW_HREF
     movie_id = _movie_id(href)
@@ -625,11 +652,15 @@ def _get_javdb_reviews(href):
         stars = len(item.select('.score-stars .icon-star:not(.gray)')) * '❤'
         time_element = item.select_one('.time')
         time_text = time_element.get_text(strip=True) if time_element else ''
-        results.append({
+        review = {
             "stars": stars,
             "time": time_text,
             "comment": comment
-        })
+        }
+        author = _review_author(item)
+        if author:
+            review['author'] = author
+        results.append(review)
     if not results:
         if soup.select_one('form[action*="/login"], form[action*="/sign_in"]') or (
             'This content requires login to view' in soup.get_text(' ', strip=True)

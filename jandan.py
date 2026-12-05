@@ -1,6 +1,7 @@
 import requests
 import random
 import logging
+from html import unescape
 from bs4 import BeautifulSoup
 from http_utils import fetch_json, fetch_response
 
@@ -141,11 +142,17 @@ def get_hot_sub_comments(comment_id, *, structured=False):
         text = soup.get_text('\n' if structured else ' ', strip=True)
         if not text:
             continue
-        comments.append({
+        comment = {
             'comment': text,
             'positive': each.get('vote_positive') or 0,
             'negative': each.get('vote_negative') or 0,
-        })
+        }
+        author = each.get('comment_author')
+        if isinstance(author, str):
+            author = unescape(author).strip()
+            if author:
+                comment['author'] = author
+        comments.append(comment)
     if structured:
         return comments
     return ''.join(

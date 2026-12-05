@@ -58,23 +58,14 @@ def _code(value):
     return FormattedMessage(f'`{escape_markdown(value, version=2, entity_type="code")}`', value)
 
 
-def _link(label, url):
-    return FormattedMessage(
-        f'[{escape_markdown(label, version=2)}]({escape_markdown(url, version=2, entity_type="text_link")})',
-        f'{label}：{url}',
-    )
-
-
 def _quote(text):
     return FormattedMessage('\n'.join('>' + line for line in text.markdown.split('\n')), text.plain)
 
 
 def _render_card(header, items, total, label, source, notices, shortened):
-    sections = [header]
+    sections = [header] if header is not None else []
     if notices:
         sections.append(_join((_italic(notice) for notice in notices), '\n'))
-    if total:
-        sections.append(_bold(f'💬 {label} · {total} 条'))
     for metadata, body in items:
         sections.append(_join([metadata, _quote(_text(body))], '\n'))
     omitted = total - len(items)
@@ -85,7 +76,8 @@ def _render_card(header, items, total, label, source, notices, shortened):
         notes.append(f'另有 {omitted} 条{label}')
     if notes:
         sections.append(_italic('，'.join(notes) + '，完整内容见原页。'))
-    sections.append(source)
+    if source is not None:
+        sections.append(source)
     return _join(sections)
 
 
@@ -129,25 +121,33 @@ def _body(review):
     return str(review.get('comment') or '').replace('\r\n', '\n').replace('\r', '\n').strip()
 
 
+def _author(review):
+    name = review.get('author')
+    return _clip(' '.join(name.split()), 80) if isinstance(name, str) else ''
+
+
 def format_javdb_message(movie, reviews, *, notices=()):
     title = _clip(' '.join(str(movie['title']).split()), 400)
     code = _clip(' '.join(str(movie['code']).split()), 80)
     score = _clip(' '.join(str(movie['score']).split()), 120)
-    header = _join([_bold(title), _join([_code(code), _text(score)], '  ·  ')], '\n')
+    url = 'https://javdb.com' + movie['href']
+    header = _join([_join([_code(code), _bold(title)], '  '), _text(score), _text(url)], '\n')
     items = []
     for review in reviews:
         body = _body(review)
         if not body:
             continue
         metadata = [_bold(f'{len(items) + 1:02d}')]
+        author = _author(review)
+        if author:
+            metadata.append(_bold(author))
         if review.get('stars'):
             metadata.append(_text(_clip(str(review['stars']), 20)))
         if review.get('time'):
             metadata.append(_italic(_clip(' '.join(str(review['time']).split()), 80)))
         items.append((_join(metadata, '  ·  '), body))
-    source = _link('打开 JavDB 原页', 'https://javdb.com' + movie['href'])
     notices = [_clip(str(notice), 300) for notice in notices if notice]
-    return _pack_reviews(header, items, '短评', source, notices)
+    return _pack_reviews(header, items, '短评', None, notices)
 
 
 def format_jandan_message(reviews, source_url):
@@ -156,11 +156,15 @@ def format_jandan_message(reviews, source_url):
         body = _body(review)
         if not body:
             continue
-        votes = f'👍 {review["positive"]}  ·  👎 {review["negative"]}'
-        metadata = _join([_bold(f'{len(items) + 1:02d}'), _text(votes)], '  ·  ')
-        items.append((metadata, body))
+        votes = f'⭕⭕[{review["positive"]}]  ·  ❌❌[{review["negative"]}]'
+        metadata = [_bold(f'{len(items) + 1:02d}')]
+        author = _author(review)
+        if author:
+            metadata.append(_bold(author))
+        metadata.append(_text(votes))
+        items.append((_join(metadata, '  ·  '), body))
     notices = () if items else ('暂无吐槽',)
-    return _pack_reviews(_bold('煎蛋'), items, '吐槽', _link('打开煎蛋原帖', source_url), notices)
+    return _pack_reviews(None, items, '吐槽', _text(source_url), notices)
 
 
 async def send_formatted_message(send, message, **kwargs):
