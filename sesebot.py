@@ -4,11 +4,13 @@ import io
 import base64
 import json
 import re
+import shutil
 import time
 import uuid
 import logging
 from collections import deque
 from datetime import datetime
+from threading import Event
 from aichat import (
     ImageGenEditNotConfiguredError,
     run_image_genedit,
@@ -16,7 +18,17 @@ from aichat import (
     stream_ai_response,
 )
 from jandan import get_top_comments, get_comment_img, get_hot_sub_comments
-from javdb import JavdbLoginRequiredError, get_javdb_ranking, download_javdb_img, download_javdb_imgs, get_javdb_reviews, get_javdb_preview, refresh_javdb_session
+from javdb import (
+    JavdbLoginRequiredError,
+    download_javdb_img,
+    download_javdb_imgs,
+    download_javdb_preview_video,
+    get_javdb_movie_page,
+    get_javdb_preview,
+    get_javdb_ranking,
+    get_javdb_reviews,
+    refresh_javdb_session,
+)
 from shici import get_shici_card
 from bnalpha import check_alpha
 from youtube import CHANNEL_IDS, check_youtube
@@ -367,7 +379,6 @@ class TelegramBot:
             movie_cover_url = msg['img_src']
             movie_code = msg['code']
             movie_score = msg['score']
-            filtered_bucket.append(movie_code)
             movie_info_msg = f"{movie_code}  {movie_title}\n{movie_score}\n{movie_url}\n"
             movie_cover = await asyncio.to_thread(download_javdb_img, movie_cover_url)
             filename = movie_cover_url.split("/")[-1]
@@ -390,59 +401,96 @@ class TelegramBot:
             ]
             reply_markup = InlineKeyboardMarkup(keyboard)
             await update.effective_message.reply_text(movie_info_msg, reply_markup=reply_markup)
+            filtered_bucket.append(movie_code)
             logger.info("JavDB cover task finished")
         except Exception as e:
             logger.exception("get_javdb_cover failed")
             await update.effective_message.reply_text('Error:\n' + str(e))
 
     async def get_javdb_details(self, update, href):
+        chat_id = str(update.effective_message.chat.id)
         try:
             logger.info("JavDB detail task started")
-            chat_id = str(update.effective_message.chat.id)
             await self.application.bot.send_message(chat_id=chat_id, text='我知道你很急，但你先别急...')
-            image_urls = await asyncio.to_thread(get_javdb_preview, href)
-            pending_photos = []
-            last_media_sent = None
-
-            async def wait_for_media_slot():
-                if last_media_sent is not None:
-                    delay = 1.5 - (time.monotonic() - last_media_sent)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-
-            async def flush_photos():
-                nonlocal last_media_sent
-                if not pending_photos:
-                    return
-                await wait_for_media_slot()
-                if len(pending_photos) == 1:
-                    await self.application.bot.send_photo(chat_id=chat_id, photo=pending_photos[0])
+            page = await asyncio.to_thread(get_javdb_movie_page, href)
+            video_cancel = Event()
+            video_task = asyncio.create_task(asyncio.to_thread(
+                download_javdb_preview_video, href, page=page, cancel_event=video_cancel,
+            ))
+            try:
+                try:
+                    image_urls = await asyncio.to_thread(get_javdb_preview, href, page=page)
+                    await self._send_javdb_preview_images(chat_id, image_urls)
+                except Exception as exc:
+                    logger.warning("JavDB preview images unavailable: %s", exc)
+                    await self.application.bot.send_message(chat_id=chat_id, text='预览图暂时无法获取，请稍后再试。')
+                try:
+                    preview_video = await video_task
+                except Exception as exc:
+                    logger.warning("JavDB preview video unavailable: %s", exc)
+                    preview_video = None
+                    preview_video_error = exc
                 else:
-                    await self.application.bot.send_media_group(
+                    preview_video_error = None
+                if preview_video:
+                    await self.application.bot.send_video(
                         chat_id=chat_id,
-                        media=[InputMediaPhoto(media=photo) for photo in pending_photos],
+                        video=preview_video,
+                        filename=f"{href.rsplit('/', 1)[-1]}.mp4",
+                        supports_streaming=True,
                     )
-                pending_photos.clear()
-                last_media_sent = time.monotonic()
-
-            for offset in range(0, len(image_urls), 10):
-                batch_urls = image_urls[offset:offset + 10]
-                preview_images = await asyncio.to_thread(download_javdb_imgs, batch_urls)
-                for image_url, preview_image in zip(batch_urls, preview_images):
-                    if self.should_send_as_photo(preview_image):
-                        pending_photos.append(preview_image)
-                    else:
-                        # Documents cannot share a Telegram media group with photos.
-                        await flush_photos()
-                        await wait_for_media_slot()
-                        filename = image_url.split("/")[-1]
-                        await self.send_image_media(chat_id=chat_id, media_bytes=preview_image, filename=filename)
-                        last_media_sent = time.monotonic()
-                await flush_photos()
+                elif preview_video_error is not None:
+                    notice = str(preview_video_error) if isinstance(preview_video_error, JavdbLoginRequiredError) else '预告片暂时无法获取，请稍后再试。'
+                    await self.application.bot.send_message(chat_id=chat_id, text=notice)
+            finally:
+                video_cancel.set()
+                if not video_task.done():
+                    video_task.cancel()
+                await asyncio.gather(video_task, return_exceptions=True)
             logger.info("JavDB detail task finished")
         except Exception as e:
             logger.exception("get_javdb_details failed")
             await self.application.bot.send_message(chat_id=chat_id, text=('Error:\n' + str(e)))
+
+    async def _send_javdb_preview_images(self, chat_id, image_urls):
+        pending_photos = []
+        last_media_sent = None
+
+        async def wait_for_media_slot():
+            if last_media_sent is not None:
+                delay = 1.5 - (time.monotonic() - last_media_sent)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+        async def flush_photos():
+            nonlocal last_media_sent
+            if not pending_photos:
+                return
+            await wait_for_media_slot()
+            if len(pending_photos) == 1:
+                await self.application.bot.send_photo(chat_id=chat_id, photo=pending_photos[0])
+            else:
+                await self.application.bot.send_media_group(
+                    chat_id=chat_id,
+                    media=[InputMediaPhoto(media=photo) for photo in pending_photos],
+                )
+            pending_photos.clear()
+            last_media_sent = time.monotonic()
+
+        for offset in range(0, len(image_urls), 10):
+            batch_urls = image_urls[offset:offset + 10]
+            preview_images = await asyncio.to_thread(download_javdb_imgs, batch_urls)
+            for image_url, preview_image in zip(batch_urls, preview_images):
+                if self.should_send_as_photo(preview_image):
+                    pending_photos.append(preview_image)
+                else:
+                    # Documents cannot share a Telegram media group with photos.
+                    await flush_photos()
+                    await wait_for_media_slot()
+                    filename = image_url.split("/")[-1]
+                    await self.send_image_media(chat_id=chat_id, media_bytes=preview_image, filename=filename)
+                    last_media_sent = time.monotonic()
+            await flush_photos()
 
     async def get_alpha_news(self, context):
         try:
@@ -1458,6 +1506,15 @@ class TelegramBot:
         self.restore_pending_reminders()
 
     def run(self):
+        ffmpeg_path = shutil.which('ffmpeg')
+        if ffmpeg_path:
+            logger.info("FFmpeg found: %s", ffmpeg_path)
+        else:
+            logger.warning(
+                "FFmpeg was not found in PATH. JavDB preview videos and WebM sticker-to-GIF "
+                "conversion require FFmpeg. Install it (Ubuntu/Debian: sudo apt install ffmpeg). "
+                "Continuing bot startup."
+            )
         self.add_handlers()
         self.set_scheduler()
         logger.info("Bot is running...")
