@@ -58,16 +58,12 @@ def _code(value):
     return FormattedMessage(f'`{escape_markdown(value, version=2, entity_type="code")}`', value)
 
 
-def _quote(text):
-    return FormattedMessage('\n'.join('>' + line for line in text.markdown.split('\n')), text.plain)
-
-
 def _render_card(header, items, total, label, source, notices, shortened):
     sections = [header] if header is not None else []
     if notices:
         sections.append(_join((_italic(notice) for notice in notices), '\n'))
     for metadata, body in items:
-        sections.append(_join([metadata, _quote(_text(body))], '\n'))
+        sections.append(_join([metadata, _text(body)], '\n'))
     omitted = total - len(items)
     notes = []
     if shortened:

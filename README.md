@@ -72,7 +72,7 @@ Examples:
 `/shici`
 
 #### Comment display
-JavDB and Jandan comments use MarkdownV2 with numbered quotes and display the author's name when the source provides it. JavDB shows the movie code before its title, followed by the score and a visible source URL before the comments. Jandan shows comments without a card title or comment-count heading, keeps its OO/XX vote labels, and places the visible source URL last. Every displayed comment is fully expanded, including long comments. Content exceeding Telegram's message limit is excerpted with a notice. Webpage previews remain enabled.
+JavDB and Jandan comments use MarkdownV2 with numbered comments, bold author names when available, and regular body text separated by blank lines. JavDB shows the movie code before its title, followed by the score and a visible source URL before the comments. Jandan shows comments without a card title or comment-count heading, keeps its OO/XX vote labels, and places the visible source URL last. Every displayed comment is fully expanded, including long comments. Content exceeding Telegram's message limit is excerpted with a notice. Webpage previews remain enabled.
 
 #### Sticker to GIF
 Send a sticker directly to the bot in a private chat (whitelisted users only).
