@@ -457,7 +457,10 @@ class TelegramBot:
             logger.info("JavDB detail task finished")
         except Exception as e:
             logger.exception("get_javdb_details failed")
-            await self.application.bot.send_message(chat_id=chat_id, text=('Error:\n' + str(e)))
+            try:
+                await self.application.bot.send_message(chat_id=chat_id, text=('Error:\n' + str(e)))
+            except Exception:
+                logger.exception("Failed to send JavDB detail error notice")
 
     async def _send_javdb_preview_images(self, chat_id, image_urls):
         pending_photos = []

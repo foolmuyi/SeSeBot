@@ -3,14 +3,12 @@ import os
 import re
 import random
 import logging
-import math
 import shutil
 import subprocess
 import tempfile
 import time
 from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from http.cookies import CookieError, SimpleCookie
 from itertools import islice
@@ -31,9 +29,6 @@ _PREVIEW_WORKERS = 3
 _MAX_IMAGE_PIXELS = 20_000_000
 _PREVIEW_DOWNLOAD_POOL = ThreadPoolExecutor(max_workers=_PREVIEW_WORKERS, thread_name_prefix="javdb-preview")
 _REVIEW_COOKIE_LOCK = Lock()
-# Decimal bytes leave room below the cloud Bot API's 50 MB upload limit.
-_MAX_PREVIEW_UPLOAD_BYTES = 49_000_000
-_PREVIEW_ESTIMATED_BYTES = 45_000_000
 _LAST_REVIEW_HREF = '/v/8w7Da'
 
 
@@ -43,18 +38,6 @@ class JavdbLoginRequiredError(ValueError):
 
 class JavdbPreviewUnavailableError(ValueError):
     pass
-
-
-class JavdbPreviewTooLargeError(JavdbPreviewUnavailableError):
-    pass
-
-
-@dataclass(frozen=True)
-class _HlsVariant:
-    url: str
-    bandwidth: int
-    average_bandwidth: int
-    audio_url: str | None
 
 
 def _fetch(url, *, error_message, timeout=(3, 30), cancel_event=None, **kwargs):
@@ -298,10 +281,10 @@ def _hls_lines(text):
     return lines[1:]
 
 
-def _hls_variants(text, playlist_url):
+def _highest_hls_variant(text, playlist_url):
     lines = _hls_lines(text)
     if not any(line.startswith('#EXT-X-STREAM-INF:') for line in lines):
-        return []
+        return None
     variants = []
     audio_tracks = []
     pending = None
@@ -320,64 +303,30 @@ def _hls_variants(text, playlist_url):
         elif not line.startswith('#'):
             if pending is None:
                 raise ValueError('JavDB preview master playlist has an unexpected URL')
-            variants.append((_media_url(playlist_url, line), pending))
+            variants.append((int(pending['BANDWIDTH']), _media_url(playlist_url, line), pending.get('AUDIO')))
             pending = None
     if pending is not None:
         raise ValueError('JavDB preview variant is missing its playlist URL')
-    result = []
-    for variant_url, attributes in variants:
-        bandwidth = int(attributes['BANDWIDTH'])
-        average = attributes.get('AVERAGE-BANDWIDTH', '')
-        average = int(average) if re.fullmatch(r'[0-9]+', average) else bandwidth
-        if not 0 < average <= bandwidth:
-            average = bandwidth
-        audio_url = None
-        audio_group = attributes.get('AUDIO')
-        if audio_group is not None:
-            tracks = [track for track in audio_tracks if track.get('GROUP-ID') == audio_group]
-            if not tracks:
-                raise ValueError('JavDB preview variant is missing its audio group')
-            track = max(tracks, key=lambda track: (track.get('DEFAULT') == 'YES', track.get('AUTOSELECT') == 'YES'))
-            if 'URI' in track:
-                audio_url = _media_url(playlist_url, track['URI'])
-        result.append(_HlsVariant(variant_url, bandwidth, average, audio_url))
-    return sorted(result, key=lambda variant: variant.bandwidth, reverse=True)
+    bandwidth, variant_url, audio_group = max(variants, key=lambda variant: variant[0])
+    audio_url = None
+    if audio_group is not None:
+        tracks = [track for track in audio_tracks if track.get('GROUP-ID') == audio_group]
+        if not tracks:
+            raise ValueError('JavDB preview variant is missing its audio group')
+        track = max(tracks, key=lambda track: (track.get('DEFAULT') == 'YES', track.get('AUTOSELECT') == 'YES'))
+        if 'URI' in track:
+            audio_url = _media_url(playlist_url, track['URI'])
+    return variant_url, bandwidth, audio_url
 
 
-def _hls_duration(text):
-    durations = []
-    segments = 0
-    for line in _hls_lines(text):
-        if line.startswith('#EXTINF:'):
-            try:
-                duration = float(line.partition(':')[2].partition(',')[0])
-            except ValueError:
-                raise ValueError('JavDB preview playlist has an invalid duration') from None
-            if not math.isfinite(duration) or duration <= 0:
-                raise ValueError('JavDB preview playlist has an invalid duration')
-            durations.append(duration)
-        elif not line.startswith('#'):
-            segments += 1
-    if not durations:
-        return None
-    if len(durations) != segments:
-        raise ValueError('JavDB preview playlist has incomplete segment durations')
-    duration = sum(durations)
-    if not math.isfinite(duration):
-        raise ValueError('JavDB preview playlist has an invalid duration')
-    return duration
-
-
-def _iter_hls_media_playlists(playlist_url, referer, cookies, *, cancel_event=None, cache=None,
-                            visited=frozenset(), variant=None, estimate_size=True, depth=0):
-    _check_download_cancelled(cancel_event)
-    if playlist_url in visited:
-        raise ValueError('JavDB preview playlists contain a cycle')
-    if depth >= 5:
-        raise ValueError('JavDB preview playlists are nested too deeply')
-    if cache is None:
-        cache = {}
-    if playlist_url not in cache:
+def _fetch_hls_media_playlist(playlist_url, referer, cookies, *, cancel_event=None):
+    visited = set()
+    audio_url = None
+    for _ in range(5):
+        _check_download_cancelled(cancel_event)
+        if playlist_url in visited:
+            raise ValueError('JavDB preview playlists contain a cycle')
+        visited.add(playlist_url)
         playlist = _fetch(
             playlist_url,
             error_message='Failed to fetch JavDB preview playlist',
@@ -386,42 +335,16 @@ def _iter_hls_media_playlists(playlist_url, referer, cookies, *, cancel_event=No
             cancel_event=cancel_event,
         )
         final_url = _media_url(playlist_url, playlist.url)
-        cache[playlist_url] = playlist.text, final_url
-    text, final_url = cache[playlist_url]
-    if final_url in visited:
-        raise ValueError('JavDB preview playlists contain a cycle')
-    variants = _hls_variants(text, final_url)
-    if variants:
-        for candidate in variants:
-            yield from _iter_hls_media_playlists(
-                candidate.url, final_url, cookies, cancel_event=cancel_event, cache=cache,
-                visited=visited | {playlist_url, final_url}, variant=candidate, estimate_size=estimate_size,
-                depth=depth + 1,
-            )
-        return
-    if estimate_size and variant is not None:
-        duration = _hls_duration(text)
-        if duration is not None:
-            # HLS variant bandwidth already includes the selected audio rendition.
-            estimated_bytes = variant.average_bandwidth * duration / 8
-            if estimated_bytes > _PREVIEW_ESTIMATED_BYTES:
-                logger.info('Skipping JavDB preview %s bps: estimated %.1f MB for %.1f seconds',
-                            variant.bandwidth, estimated_bytes / 1_000_000, duration)
-                return
-            logger.info('Selected JavDB preview %s bps: estimated %.1f MB for %.1f seconds',
-                        variant.bandwidth, estimated_bytes / 1_000_000, duration)
-        else:
-            logger.info('Selected JavDB preview %s bps; duration unavailable, enforcing download size limit',
-                        variant.bandwidth)
-    yield text, final_url, variant.audio_url if variant is not None else None
-
-
-def _fetch_hls_media_playlist(playlist_url, referer, cookies, *, cancel_event=None, cache=None):
-    # Audio groups need only their default/highest track; the combined size is
-    # enforced by the caller when downloading the video and audio streams.
-    return next(_iter_hls_media_playlists(
-        playlist_url, referer, cookies, cancel_event=cancel_event, cache=cache, estimate_size=False,
-    ))
+        if final_url != playlist_url and final_url in visited:
+            raise ValueError('JavDB preview playlists contain a cycle')
+        visited.add(final_url)
+        variant = _highest_hls_variant(playlist.text, final_url)
+        if variant is None:
+            return playlist.text, final_url, audio_url
+        playlist_url, bandwidth, audio_url = variant
+        logger.info('Selected highest-bandwidth JavDB preview variant: %s bps', bandwidth)
+        referer = final_url
+    raise ValueError('JavDB preview playlists are nested too deeply')
 
 
 def _parse_hls_playlist(text, playlist_url):
@@ -474,7 +397,7 @@ def _decrypt_hls_segment(segment, key, iv):
     return decrypted[:-padding]
 
 
-def _download_hls_media(text, playlist_url, cookies, destination, *, cancel_event=None, max_bytes=None):
+def _download_hls_media(text, playlist_url, cookies, destination, *, cancel_event=None):
     segments = _parse_hls_playlist(text, playlist_url)
     keys = {}
     for _, key_url, _ in segments:
@@ -506,11 +429,7 @@ def _download_hls_media(text, playlist_url, cookies, destination, *, cancel_even
         return _decrypt_hls_segment(response.content, keys[key_url], iv)
 
     with open(destination, 'wb') as source_file:
-        written = 0
         for segment in _ordered_downloads(download_segment, segments, cancel_event=cancel_event):
-            written += len(segment)
-            if max_bytes is not None and written > max_bytes:
-                raise JavdbPreviewTooLargeError('预告片超过 Telegram 的大小限制。')
             source_file.write(segment)
 
 
@@ -563,53 +482,36 @@ def download_javdb_preview_video(href, *, page=None, cancel_event=None):
             raise ValueError('Failed to fetch JavDB preview video: invalid preview response') from None
         _save_refreshed_review_cookie(preview, cookies)
         cookies = _get_review_cookies()
-    cache = {}
-    for playlist_text, media_url, audio_url in _iter_hls_media_playlists(
-        playlist_url, movie_url, cookies, cancel_event=cancel_event, cache=cache,
-    ):
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                source = os.path.join(directory, 'preview.ts')
-                output = os.path.join(directory, 'preview.mp4')
-                _download_hls_media(
-                    playlist_text, media_url, cookies, source,
-                    cancel_event=cancel_event, max_bytes=_MAX_PREVIEW_UPLOAD_BYTES,
-                )
-                command = [ffmpeg, '-nostdin', '-y', '-loglevel', 'error', '-i', source]
-                if audio_url is not None:
-                    audio_text, audio_url, nested_audio = _fetch_hls_media_playlist(
-                        audio_url, media_url, cookies, cancel_event=cancel_event, cache=cache,
-                    )
-                    if nested_audio is not None:
-                        raise ValueError('JavDB preview audio playlist has an unsupported audio group')
-                    audio_source = os.path.join(directory, 'audio.ts')
-                    remaining = _MAX_PREVIEW_UPLOAD_BYTES - os.path.getsize(source)
-                    _download_hls_media(
-                        audio_text, audio_url, cookies, audio_source,
-                        cancel_event=cancel_event, max_bytes=remaining,
-                    )
-                    command.extend(['-i', audio_source, '-map', '0:v:0', '-map', '1:a:0'])
-                command.extend(['-c', 'copy', '-movflags', '+faststart', output])
-                _check_download_cancelled(cancel_event)
-                result = subprocess.run(command, capture_output=True, text=True, timeout=120)
-                if result.returncode != 0:
-                    logger.warning('ffmpeg could not remux JavDB preview: %s', result.stderr.strip()[-300:])
-                    raise ValueError('Failed to prepare JavDB preview video')
-                _check_download_cancelled(cancel_event)
-                size = os.path.getsize(output)
-                if not size:
-                    raise ValueError('JavDB preview video is empty')
-                if size > _MAX_PREVIEW_UPLOAD_BYTES:
-                    raise JavdbPreviewTooLargeError('预告片超过 Telegram 的大小限制。')
-                with open(output, 'rb') as output_file:
-                    video = output_file.read(_MAX_PREVIEW_UPLOAD_BYTES + 1)
-                if len(video) > _MAX_PREVIEW_UPLOAD_BYTES:
-                    raise JavdbPreviewTooLargeError('预告片超过 Telegram 的大小限制。')
-                logger.info('JavDB preview prepared for upload: %.1f MB', len(video) / 1_000_000)
-                return video
-        except JavdbPreviewTooLargeError:
-            logger.info('JavDB preview exceeded the upload limit; trying the next lower bitrate')
-    raise JavdbPreviewTooLargeError('这部预告片没有符合 Telegram 大小限制的版本，暂时无法发送。')
+    playlist_text, media_url, audio_url = _fetch_hls_media_playlist(
+        playlist_url, movie_url, cookies, cancel_event=cancel_event,
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        source = os.path.join(directory, 'preview.ts')
+        output = os.path.join(directory, 'preview.mp4')
+        _download_hls_media(playlist_text, media_url, cookies, source, cancel_event=cancel_event)
+        command = [ffmpeg, '-nostdin', '-y', '-loglevel', 'error', '-i', source]
+        if audio_url is not None:
+            audio_text, audio_url, nested_audio = _fetch_hls_media_playlist(
+                audio_url, media_url, cookies, cancel_event=cancel_event,
+            )
+            if nested_audio is not None:
+                raise ValueError('JavDB preview audio playlist has an unsupported audio group')
+            audio_source = os.path.join(directory, 'audio.ts')
+            _download_hls_media(audio_text, audio_url, cookies, audio_source, cancel_event=cancel_event)
+            command.extend(['-i', audio_source, '-map', '0:v:0', '-map', '1:a:0'])
+        command.extend(['-c', 'copy', '-movflags', '+faststart', output])
+        _check_download_cancelled(cancel_event)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            logger.warning('ffmpeg could not remux JavDB preview: %s', result.stderr.strip()[-300:])
+            raise ValueError('Failed to prepare JavDB preview video')
+        _check_download_cancelled(cancel_event)
+        with open(output, 'rb') as output_file:
+            video = output_file.read()
+        if not video:
+            raise ValueError('JavDB preview video is empty')
+        logger.info('JavDB preview prepared for upload: %.1f MB', len(video) / 1_000_000)
+        return video
 
 
 def get_javdb_ranking(filtered):
