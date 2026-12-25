@@ -43,7 +43,7 @@ When a master playlist offers multiple video variants, the bot selects the highe
 
 The bot downloads the chosen preview without estimating or limiting its file size, and submits the completed MP4 directly to Telegram. If Telegram rejects the upload (for example, `Request entity too large`), the error is logged and a notice is sent to the chat. Failure to send that notice is also caught and logged. Preview images already sent remain available, and later commands can continue. No local video encoding or `ffprobe` is needed.
 
-At startup, the bot checks for FFmpeg in `PATH` and logs its executable path or a warning with installation instructions. This check only writes to the logs and allows startup to continue when FFmpeg is missing; JavDB preview videos and WebM sticker-to-GIF conversion require it.
+At startup, the bot checks for FFmpeg and `gifsicle` in `PATH` and logs their executable paths or warnings with installation instructions. These checks only write to the logs and allow startup to continue when either tool is missing. JavDB preview videos and WebM sticker-to-GIF conversion require FFmpeg; `gifsicle` enables optional additional lossless GIF compression (`sudo apt install gifsicle`).
 
 ### YouTube channel monitoring
 Add channel IDs to `CHANNEL_IDS` in `youtube.py` (one ID per line; an empty list disables monitoring).
@@ -80,10 +80,16 @@ JavDB and Jandan comments use MarkdownV2 with numbered comments, bold author nam
 Send a sticker directly to the bot in a private chat (whitelisted users only).
 Static WebP, animated TGS, and video WebM stickers are converted to a `sticker.gif` file.
 Static stickers produce a single-frame GIF; animations loop at up to 25 FPS, with a maximum size of 512 pixels.
+When FFmpeg is available, TGS and WebM animations use a shared 256-color palette and frame differences to reduce file size while keeping the existing resolution and frame rate. Error-diffusion dithering is limited to the changed region to avoid unnecessary changes in static areas. TGS conversion still works without FFmpeg, using the original Pillow encoder.
+Installing the optional `gifsicle` tool enables an additional lossless optimization pass for all sticker formats. The bot keeps the smaller file and falls back to the converted GIF if optimization fails or times out. Compression depends on the animation; no extra resizing, frame dropping, or lossy GIF compression is applied.
 The GIF is sent as a document to preserve the actual GIF file rather than Telegram's MP4 animation conversion.
 Install the updated Python requirements for TGS support. WebM conversion also needs FFmpeg on the server:
 ```Shell
 sudo apt install ffmpeg
+```
+For additional lossless GIF compression:
+```Shell
+sudo apt install gifsicle
 ```
 
 #### Run as systemd service

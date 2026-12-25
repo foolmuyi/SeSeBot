@@ -1532,6 +1532,14 @@ class TelegramBot:
                 "conversion require FFmpeg. Install it (Ubuntu/Debian: sudo apt install ffmpeg). "
                 "Continuing bot startup."
             )
+        gifsicle_path = shutil.which('gifsicle')
+        if gifsicle_path:
+            logger.info("gifsicle found: %s", gifsicle_path)
+        else:
+            logger.warning(
+                "gifsicle was not found in PATH. Additional lossless GIF optimization is disabled. "
+                "Install it (Ubuntu/Debian: sudo apt install gifsicle). Continuing bot startup."
+            )
         self.add_handlers()
         self.set_scheduler()
         logger.info("Bot is running...")

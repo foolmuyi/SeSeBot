@@ -11,6 +11,7 @@ from pathlib import Path
 MAX_STICKER_BYTES = 8 * 1024 * 1024
 MAX_GIF_BYTES = 40 * 1024 * 1024
 CONVERSION_TIMEOUT = 45
+OPTIMIZATION_TIMEOUT = 10
 GIF_FPS = 25
 logger = logging.getLogger(__name__)
 
@@ -25,51 +26,91 @@ async def sticker_to_gif(data, sticker_format):
         source = Path(directory) / f"sticker.{sticker_format}"
         output = Path(directory) / "sticker.gif"
         source.write_bytes(data)
-        if sticker_format == "webm":
-            ffmpeg = shutil.which("ffmpeg")
-            if not ffmpeg:
-                raise RuntimeError("Video stickers require FFmpeg; install it on the bot server")
-            command = [
-                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                "-threads", "1", "-c:v", "libvpx-vp9", "-i", str(source),
-                "-t", "10", "-an", "-filter_complex_threads", "1", "-filter_complex",
-                f"fps={GIF_FPS},scale=w='min(512,iw)':h='min(512,ih)':"
-                "force_original_aspect_ratio=decrease:flags=lanczos,"
-                "split[a][b];[a]palettegen=reserve_transparent=1[p];"
-                "[b][p]paletteuse=dither=sierra2_4a:alpha_threshold=128",
-                "-loop", "0", str(output),
-            ]
-        else:
-            command = [sys.executable, str(Path(__file__).resolve()), sticker_format, str(source), str(output)]
-
-        process = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-        )
-        communication = asyncio.create_task(process.communicate())
         try:
-            _, stderr = await asyncio.wait_for(asyncio.shield(communication), CONVERSION_TIMEOUT)
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-            await communication
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+            await asyncio.wait_for(_convert_sticker(source, output, sticker_format), CONVERSION_TIMEOUT)
+        except asyncio.TimeoutError as exc:
             raise RuntimeError("Sticker conversion timed out; please try a different sticker") from exc
-        if process.returncode:
-            details = stderr.decode("utf-8", errors="replace").strip()
-            logger.error("Sticker conversion failed (%s): %s", sticker_format, details[-2000:])
-            if "No module named 'rlottie_python'" in details:
-                raise RuntimeError("Animated stickers require rlottie-python; install the updated requirements")
-            raise RuntimeError("Could not convert this sticker to GIF")
         if not output.is_file() or not 0 < output.stat().st_size <= MAX_GIF_BYTES:
             raise ValueError("Converted GIF is empty or exceeds 40 MB")
+        await _optimize_gif(output)
         result = output.read_bytes()
         if not result.startswith((b"GIF87a", b"GIF89a")):
             raise ValueError("Converter did not produce a GIF")
         return result
+
+
+async def _run_command(command):
+    process = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    communication = asyncio.create_task(process.communicate())
+    try:
+        _, stderr = await asyncio.shield(communication)
+    except asyncio.CancelledError:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await communication
+        raise
+    if process.returncode:
+        details = stderr.decode("utf-8", errors="replace").strip()
+        logger.error("Sticker converter failed (%s): %s", command[0], details[-2000:])
+        if "No module named 'rlottie_python'" in details:
+            raise RuntimeError("Animated stickers require rlottie-python; install the updated requirements")
+        raise RuntimeError("Could not convert this sticker to GIF")
+
+
+async def _convert_sticker(source, output, sticker_format):
+    ffmpeg = shutil.which("ffmpeg")
+    renderer = [sys.executable, str(Path(__file__).resolve()), sticker_format, str(source)]
+    if sticker_format == "webp" or (sticker_format == "tgs" and not ffmpeg):
+        await _run_command([*renderer, str(output)])
+        return
+    if not ffmpeg:
+        raise RuntimeError("Video stickers require FFmpeg; install it on the bot server")
+    if sticker_format == "tgs":
+        # Keep RGBA frames lossless until FFmpeg builds one palette for the animation.
+        rendered = source.with_suffix(".png")
+        await _run_command([*renderer, str(rendered)])
+        source = rendered
+
+    decoder = ["-c:v", "libvpx-vp9"] if sticker_format == "webm" else []
+    fps_filter = f"fps={GIF_FPS}," if sticker_format == "webm" else ""
+    await _run_command([
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-threads", "1", *decoder, "-i", str(source),
+        "-t", "10", "-an", "-filter_complex_threads", "1", "-filter_complex",
+        fps_filter + "scale=w='min(512,iw)':h='min(512,ih)':"
+        "force_original_aspect_ratio=decrease:flags=lanczos,"
+        "split[a][b];[a]palettegen=reserve_transparent=1[p];"
+        "[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle:alpha_threshold=128",
+        "-gifflags", "+offsetting+transdiff", "-loop", "0", str(output),
+    ])
+
+
+async def _optimize_gif(output):
+    gifsicle = shutil.which("gifsicle")
+    if not gifsicle:
+        return
+    optimized = output.with_name("optimized.gif")
+    try:
+        # No lossy quantization: only optimize palettes and redundant frame data.
+        await asyncio.wait_for(_run_command([
+            gifsicle, "-O3", "--no-comments", "--no-names",
+            str(output), "--output", str(optimized),
+        ]), OPTIMIZATION_TIMEOUT)
+        if not optimized.is_file() or not 0 < optimized.stat().st_size < output.stat().st_size:
+            return
+        with optimized.open("rb") as candidate:
+            if candidate.read(6) not in (b"GIF87a", b"GIF89a"):
+                return
+        original_size = output.stat().st_size
+        optimized.replace(output)
+        logger.info("Lossless GIF optimization: %s -> %s bytes", original_size, output.stat().st_size)
+    except (OSError, RuntimeError, asyncio.TimeoutError):
+        logger.warning("GIF optimization failed; using the original GIF", exc_info=True)
 
 
 def _render_image(source, output, sticker_format):
@@ -100,6 +141,7 @@ def _render_image(source, output, sticker_format):
         animation.save_animation(
             str(output), fps=min(GIF_FPS, fps),
             width=max(1, round(width * scale)), height=max(1, round(height * scale)),
+            **({"compress_level": 1} if output.suffix == ".png" else {}),
         )
 
 
