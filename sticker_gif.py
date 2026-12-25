@@ -15,9 +15,6 @@ MAX_GIF_BYTES = 40 * 1024 * 1024
 CONVERSION_TIMEOUT = 45
 OPTIMIZATION_TIMEOUT = 10
 GIF_FPS = 25
-GIF_LOSSY = 20  # gifsicle's color-error setting, not a percentage; 0 disables it.
-LOSSY_MIN_BYTES = 512 * 1024
-LOSSY_MIN_SAVINGS = 0.10
 logger = logging.getLogger(__name__)
 
 
@@ -133,40 +130,31 @@ async def _optimize_gif(output):
     gifsicle = shutil.which("gifsicle")
     if not gifsicle:
         return
-    levels = (0, GIF_LOSSY) if GIF_LOSSY > 0 else (0,)
-    for lossy in levels:
+    optimized = output.with_name("optimized.gif")
+    try:
         original_size = output.stat().st_size
-        if lossy and original_size < LOSSY_MIN_BYTES:
-            continue
-        optimized = output.with_name("optimized-lossy.gif" if lossy else "optimized.gif")
-        options = [f"--lossy={lossy}"] if lossy else []
-        label = f"Lightly lossy (level {lossy})" if lossy else "Lossless"
-        try:
-            await asyncio.wait_for(_run_command([
-                gifsicle, "-O3", "--no-comments", "--no-names", *options,
-                str(output), "--output", str(optimized),
-            ]), OPTIMIZATION_TIMEOUT)
-            if not optimized.is_file() or optimized.stat().st_size == 0:
-                return
-            with optimized.open("rb") as candidate:
-                if candidate.read(6) not in (b"GIF87a", b"GIF89a"):
-                    return
-            optimized_size = optimized.stat().st_size
-            savings = 1 - optimized_size / original_size
-            if optimized_size >= original_size or (lossy and savings < LOSSY_MIN_SAVINGS):
-                logger.info(
-                    "%s GIF candidate not used: %s -> %s bytes (%.1f%% smaller)",
-                    label, original_size, optimized_size, 100 * savings,
-                )
-                continue
-            optimized.replace(output)
-            logger.info(
-                "%s GIF optimization: %s -> %s bytes (%.1f%% smaller)",
-                label, original_size, optimized_size, 100 * savings,
-            )
-        except (OSError, RuntimeError, asyncio.TimeoutError):
-            logger.warning("%s GIF optimization failed; keeping the current GIF", label, exc_info=True)
+        await asyncio.wait_for(_run_command([
+            gifsicle, "-O3", "--no-comments", "--no-names",
+            str(output), "--output", str(optimized),
+        ]), OPTIMIZATION_TIMEOUT)
+        if not optimized.is_file() or optimized.stat().st_size == 0:
             return
+        with optimized.open("rb") as candidate:
+            if candidate.read(6) not in (b"GIF87a", b"GIF89a"):
+                return
+        optimized_size = optimized.stat().st_size
+        if optimized_size >= original_size:
+            logger.info(
+                "Lossless GIF candidate not used: %s -> %s bytes", original_size, optimized_size,
+            )
+            return
+        optimized.replace(output)
+        logger.info(
+            "Lossless GIF optimization: %s -> %s bytes (%.1f%% smaller)",
+            original_size, optimized_size, 100 * (1 - optimized_size / original_size),
+        )
+    except (OSError, RuntimeError, asyncio.TimeoutError):
+        logger.warning("Lossless GIF optimization failed; keeping the converted GIF", exc_info=True)
 
 
 def _render_image(source, output, sticker_format):
