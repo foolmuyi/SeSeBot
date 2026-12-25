@@ -1529,7 +1529,8 @@ class TelegramBot:
         else:
             logger.warning(
                 "FFmpeg was not found in PATH. JavDB preview videos and WebM sticker-to-GIF "
-                "conversion require FFmpeg. Install it (Ubuntu/Debian: sudo apt install ffmpeg). "
+                "conversion require FFmpeg. Run bash install.sh on Ubuntu/Debian, "
+                "or install it with sudo apt install ffmpeg. "
                 "Continuing bot startup."
             )
         gifsicle_path = shutil.which('gifsicle')
@@ -1538,7 +1539,8 @@ class TelegramBot:
         else:
             logger.warning(
                 "gifsicle was not found in PATH. Additional lossless GIF optimization is disabled. "
-                "Install it (Ubuntu/Debian: sudo apt install gifsicle). Continuing bot startup."
+                "Run bash install.sh on Ubuntu/Debian, or install it with sudo apt install gifsicle. "
+                "Continuing bot startup."
             )
         self.add_handlers()
         self.set_scheduler()

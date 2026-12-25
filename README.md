@@ -8,10 +8,10 @@ Telegram bot for ~~downloading Setu~~ and chatting with LLM.
 ```Shell
 git clone https://github.com/foolmuyi/SeSeBot.git
 cd SeSeBot
-python3 -m venv venv
-source ./venv/bin/activate
-pip3 install -r requirements.txt
+bash install.sh
 ```
+
+This script is intended for a fresh Ubuntu/Debian installation. It installs `python3`, `python3-venv`, FFmpeg and gifsicle through `apt-get`, creates the project's `venv`, and installs the Python requirements into it. Run the script as the account that owns the checkout; it uses `sudo` for system package installation when needed. Existing deployments can continue using their current environment. Configure the bot below before starting it.
 
 ## Configuration
 - Create `.env` and set the following environment variables:
@@ -35,7 +35,7 @@ JAVDB_COOKIE='name=value; another_name=value'
 ```
 Use the actual header value in place of the example. Keep it private; it grants access to your logged-in session. The bot sends these cookies with JavDB review and movie-preview requests. After a successful review or authenticated preview response, any new `_jdb_session` cookie issued by JavDB is used immediately and saved back to `.env` with owner-only permissions; the bot's service user therefore needs write access to that file. Other cookies and environment settings are preserved.
 
-With `JAVDB_COOKIE` configured, a background keepalive reads reviews once an hour, starting one minute after startup. It uses the last successfully requested movie, or `/v/8w7Da` until the first successful request. This can extend the session only if JavDB renews it during requests; it cannot restore a revoked or expired login. A redirect to the login page means the current cookie was not accepted, which does not establish whether it expired or was invalidated for another reason. If this happens, update `JAVDB_COOKIE` from a working browser session and restart. The bot still sends the cover, movie information, and buttons when reviews are unavailable. The detail button also sends the logged-in preview video after the preview images. The video is an encrypted HLS playlist, so the server needs FFmpeg (`sudo apt install ffmpeg`) and the `cryptography` Python package.
+With `JAVDB_COOKIE` configured, a background keepalive reads reviews once an hour, starting one minute after startup. It uses the last successfully requested movie, or `/v/8w7Da` until the first successful request. This can extend the session only if JavDB renews it during requests; it cannot restore a revoked or expired login. A redirect to the login page means the current cookie was not accepted, which does not establish whether it expired or was invalidated for another reason. If this happens, update `JAVDB_COOKIE` from a working browser session and restart. The bot still sends the cover, movie information, and buttons when reviews are unavailable. The detail button also sends the logged-in preview video after the preview images. The video is an encrypted HLS playlist, so the server needs FFmpeg (`sudo apt install ffmpeg`) and the `cryptography` Python package; `install.sh` installs both.
 
 Images and video normally share one movie-page request. If the login is rejected, the bot retries the public page without cookies to keep preview images available. Image and video-segment downloads share a limit of three concurrent requests. Video segments are decrypted and written in playback order to a temporary file before FFmpeg prepares the MP4. Images and video can still be sent when the other is unavailable. The video download checks for FFmpeg before fetching the playlist or segments.
 
@@ -43,7 +43,7 @@ When a master playlist offers multiple video variants, the bot selects the highe
 
 The bot downloads the chosen preview without estimating or limiting its file size, and submits the completed MP4 directly to Telegram. If Telegram rejects the upload (for example, `Request entity too large`), the error is logged and a notice is sent to the chat. Failure to send that notice is also caught and logged. Preview images already sent remain available, and later commands can continue. No local video encoding or `ffprobe` is needed.
 
-At startup, the bot checks for FFmpeg and `gifsicle` in `PATH` and logs their executable paths or warnings with installation instructions. These checks only write to the logs and allow startup to continue when either tool is missing. JavDB preview videos and WebM sticker-to-GIF conversion require FFmpeg; `gifsicle` enables optional additional lossless GIF compression (`sudo apt install gifsicle`).
+At startup, the bot checks for FFmpeg and `gifsicle` in `PATH` and logs their executable paths or warnings with installation instructions. These checks only write to the logs and allow startup to continue when either tool is missing. On Ubuntu/Debian, run `bash install.sh` to install all dependencies together. JavDB preview videos and WebM sticker-to-GIF conversion require FFmpeg; `gifsicle` enables additional lossless GIF compression.
 
 ### YouTube channel monitoring
 Add channel IDs to `CHANNEL_IDS` in `youtube.py` (one ID per line; an empty list disables monitoring).
@@ -58,7 +58,7 @@ Keep the extractor up to date with `pip install -U yt-dlp` when YouTube changes 
 
 ## Usage
 #### Run in Terminal
-`Python3 sesebot.py`
+`./venv/bin/python sesebot.py`
 
 #### Reminder command
 `/remind <natural language>`
@@ -79,17 +79,15 @@ JavDB and Jandan comments use MarkdownV2 with numbered comments, bold author nam
 #### Sticker to GIF
 Send a sticker directly to the bot in a private chat (whitelisted users only).
 Static WebP, animated TGS, and video WebM stickers are converted to a `sticker.gif` file.
-Static stickers produce a single-frame GIF; animations loop at up to 25 FPS, with a maximum size of 512 pixels.
-When FFmpeg is available, TGS and WebM animations use a shared 256-color palette and frame differences to reduce file size while keeping the existing resolution and frame rate. Error-diffusion dithering is limited to the changed region to avoid unnecessary changes in static areas. TGS conversion still works without FFmpeg, using the original Pillow encoder.
-Installing the optional `gifsicle` tool enables an additional lossless optimization pass for all sticker formats. The bot keeps the smaller file and falls back to the converted GIF if optimization fails or times out. Compression depends on the animation; no extra resizing, frame dropping, or lossy GIF compression is applied.
+Static stickers produce a single-frame GIF; animations loop at the lower of their source frame rate and 25 FPS, with a maximum size of 512 pixels. Lower-rate stickers keep their timing without being padded to 25 FPS. TGS sampling follows this limit; WebM uses `ffprobe` (included in the FFmpeg system package) to detect the source rate and resamples only rates above the limit.
+GIF frame delays have 10 ms precision, so rates such as 24 FPS use alternating delays to approximate the original timing without accumulating rounding errors. The 25 FPS limit uses exact 40 ms delays for better compatibility and smaller files.
+When FFmpeg is available, TGS and WebM animations use a shared 256-color palette and frame differences to reduce file size while keeping the existing resolution and the frame-rate policy above. Error-diffusion dithering is limited to the changed region to avoid unnecessary changes in static areas. TGS conversion still works without FFmpeg, using the original Pillow encoder.
+The installation script installs `gifsicle`. The bot first applies lossless optimization, then tries light color-loss compression (`--lossy=20`) for GIFs that are still at least 512 KiB. It keeps the lossy candidate only if it is at least 10% smaller than the lossless result. The setting is an encoder parameter, not a percentage of quality loss. Set `GIF_LOSSY = 0` in `sticker_gif.py` to use only lossless optimization.
+These passes keep the dimensions, playback timing and transparency. They do not further resize the image or drop frames. If an optimization fails, times out or does not help enough, the bot keeps the previous result. Logs distinguish lossless and lossy savings and report the total reduction after GIF generation. Compression depends on the animation; a small lossless saving is normal once redundant frame data has already been removed.
 The GIF is sent as a document to preserve the actual GIF file rather than Telegram's MP4 animation conversion.
-Install the updated Python requirements for TGS support. WebM conversion also needs FFmpeg on the server:
+Install the Python requirements for TGS support and the FFmpeg and gifsicle system packages together:
 ```Shell
-sudo apt install ffmpeg
-```
-For additional lossless GIF compression:
-```Shell
-sudo apt install gifsicle
+bash install.sh
 ```
 
 #### Run as systemd service
